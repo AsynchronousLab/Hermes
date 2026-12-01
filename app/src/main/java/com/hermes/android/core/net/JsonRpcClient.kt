@@ -77,6 +77,19 @@ data class RpcEvent(
 )
 
 /**
+ * A server→client request: the gateway is parked on the user's answer.
+ *
+ * `id` is `srq-…`; reply with the SAME id via [JsonRpcClient.respondServerRequest]
+ * (or decline with [JsonRpcClient.failServerRequest]). Never routed through the
+ * pending map — that is for client→server calls only.
+ */
+data class ServerRequestFrame(
+    val id: String,
+    val method: String,
+    val params: JsonObject,
+)
+
+/**
  * JSON-RPC 2.0 client over the gateway's `/api/ws` WebSocket.
  *
  * Handshake (probed live against Agent 0.21.5):
@@ -172,6 +185,13 @@ class JsonRpcClient(
         extraBufferCapacity = 1024,
     )
     val events: SharedFlow<RpcEvent> = _events.asSharedFlow()
+
+    /** Unanswered server→client requests (approval / clarify / masked value). */
+    private val _serverRequests = MutableSharedFlow<ServerRequestFrame>(
+        replay = 16,
+        extraBufferCapacity = 64,
+    )
+    val serverRequests: SharedFlow<ServerRequestFrame> = _serverRequests.asSharedFlow()
 
     private val _state = MutableStateFlow(RpcConnectionState.Disconnected)
     val state: StateFlow<RpcConnectionState> = _state.asStateFlow()
@@ -661,6 +681,11 @@ private fun handleFrame(text: String) {
         val method = (obj["method"] as? JsonPrimitive)?.contentOrNullSafe()
 
         if (id != null) {
+            if (method != null && id.startsWith("srq-")) {
+                val params = obj["params"] as? JsonObject ?: JsonObject(emptyMap())
+                _serverRequests.tryEmit(ServerRequestFrame(id, method, params))
+                return
+            }
             pending.remove(id)?.takeIf { !it.isCompleted }?.complete(obj)
             return
         }
@@ -745,6 +770,39 @@ private fun handleFrame(text: String) {
         params: JsonObject = JsonObject(emptyMap()),
         timeoutMs: Long = 30_000,
     ): JsonObject = rpc(method, params, JsonObject.serializer(), timeoutMs)
+
+    /** Answer a `srq-` server request with the SAME id: `{jsonrpc, id, result}`. */
+    suspend fun respondServerRequest(requestId: String, result: JsonObject) = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("jsonrpc", JsonPrimitive("2.0"))
+            put("id", JsonPrimitive(requestId))
+            put("result", result)
+        }
+        mutex.withLock {
+            val ws = socket ?: throw RpcFailure.NotConnected("server-request")
+            if (!runCatching { ws.send(payload.toString()) }.getOrDefault(false)) {
+                throw RpcFailure.Rpc(-1, "WebSocket 发送失败: $requestId")
+            }
+        }
+    }
+
+    /**
+     * Decline a server request this build cannot render.
+     *
+     * An error response ends the wait immediately, exactly like a missing handler;
+     * silently dropping the frame would park the agent for the full deadline.
+     */
+    suspend fun failServerRequest(requestId: String, message: String) = withContext(Dispatchers.IO) {
+        val payload = buildJsonObject {
+            put("jsonrpc", JsonPrimitive("2.0"))
+            put("id", JsonPrimitive(requestId))
+            put("error", buildJsonObject {
+                put("code", JsonPrimitive(-32601))
+                put("message", JsonPrimitive(message))
+            })
+        }
+        mutex.withLock { runCatching { socket?.send(payload.toString()) } }
+    }
 
     /** Fire-and-forget, for notifications the server does not answer. */
     fun notify(method: String, params: JsonObject = JsonObject(emptyMap())) {

@@ -122,11 +122,22 @@ data class ChatUiState(
     val restoreDraft: String? = null,
 )
 
-/** An interactive request the agent is blocked on (approval / clarify). */
+/** An interactive request the agent is blocked on (approval / clarify / value). */
 data class ServerRequest(
     val id: String,
     val kind: Kind,
     val text: String,
+    /** Approval choices offered by the server: once / session / always / deny. */
+    val choices: List<String> = emptyList(),
+    /** Clarify batch; a single-question request maps to one entry. */
+    val questions: List<Question> = emptyList(),
+    /**
+     * True when the card came from a `srq-` server request and must be answered
+     * with that SAME id (legacy `approval.received` RPC would not resolve it).
+     */
+    val overSocket: Boolean = false,
 ) {
-    enum class Kind { APPROVAL, CLARIFY, OTHER }
+    enum class Kind { APPROVAL, CLARIFY, VALUE, OTHER }
+
+    data class Question(val qid: String, val question: String)
 }

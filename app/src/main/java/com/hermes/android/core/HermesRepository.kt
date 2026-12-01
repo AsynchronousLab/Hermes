@@ -51,6 +51,7 @@ class HermesRepository {
     val rest = HermesRest(client) { config }
 
     val events: SharedFlow<com.hermes.android.core.net.RpcEvent> get() = rpc.events
+    val serverRequests: SharedFlow<com.hermes.android.core.net.ServerRequestFrame> get() = rpc.serverRequests
     val connection: StateFlow<com.hermes.android.core.net.RpcConnectionState> get() = rpc.state
 
     /**
@@ -349,6 +350,22 @@ class HermesRepository {
             buildJsonObject {
                 put("source", ANDROID_SESSION_SOURCE)
                 if (!profile.isNullOrBlank()) put("profile", profile)
+                // Model-visible, transcript-hidden device context: a native
+                // client is the only place these facts can come from. Older
+                // gateways ignore unknown seed rows, so this degrades to a
+                // plain create instead of failing.
+                runCatching {
+                    put(
+                        "messages",
+                        buildJsonArray {
+                            add(buildJsonObject {
+                                put("role", "user")
+                                put("content", DeviceContext.seed())
+                                put("display_kind", "hidden")
+                            })
+                        },
+                    )
+                }
             },
             SessionCreated.serializer(),
         )
@@ -502,8 +519,25 @@ class HermesRepository {
     suspend fun sessionEvents(): SessionEventsResult =
         rpc.rpc("session.events.since", JsonObject(emptyMap()), SessionEventsResult.serializer())
 
+    /**
+     * Declares what this build can answer.
+     *
+     * `server_requests: true` is required before the gateway will *send*
+     * approvals: a client that never advertises gets every approval failed fast
+     * (read as a denial) instead of a card.
+     */
     suspend fun capabilities(): CapabilitiesResult =
-        rpc.rpc("client.capabilities", JsonObject(emptyMap()), CapabilitiesResult.serializer())
+        rpc.rpc(
+            "client.capabilities",
+            buildJsonObject { put("server_requests", JsonPrimitive(true)) },
+            CapabilitiesResult.serializer(),
+        )
+
+    /** Answer a `srq-` approval / clarify / masked-value request. */
+    suspend fun respondServerRequest(id: String, result: JsonObject) = rpc.respondServerRequest(id, result)
+
+    /** Decline a request this build cannot render, so the agent stops waiting. */
+    suspend fun failServerRequest(id: String, message: String) = rpc.failServerRequest(id, message)
 
     // -------------------------------------------------------------- models ---
 

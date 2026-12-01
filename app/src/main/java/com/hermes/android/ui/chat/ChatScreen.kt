@@ -37,6 +37,8 @@ import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -1051,7 +1053,11 @@ private fun RequestCard(req: ServerRequest, onRespond: (String) -> Unit) {
     ) {
         Column(Modifier.padding(12.dp)) {
             Text(
-                if (req.kind == ServerRequest.Kind.APPROVAL) "需要你的授权" else "Hermes 想确认一下",
+                when (req.kind) {
+                    ServerRequest.Kind.APPROVAL -> "需要你的授权"
+                    ServerRequest.Kind.VALUE -> "需要一个密码 / 密钥"
+                    else -> "Hermes 想确认一下"
+                },
                 style = MaterialTheme.typography.titleMedium,
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
             )
@@ -1063,26 +1069,53 @@ private fun RequestCard(req: ServerRequest, onRespond: (String) -> Unit) {
                 color = MaterialTheme.colorScheme.onTertiaryContainer,
             )
             Spacer(Modifier.height(8.dp))
-            if (req.kind == ServerRequest.Kind.CLARIFY) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = answer,
-                        onValueChange = { answer = it },
-                        modifier = Modifier.weight(1f),
-                        placeholder = { Text("输入你的回答", fontSize = 13.sp) },
-                        singleLine = true,
-                        shape = RoundedCornerShape(10.dp),
-                    )
-                    Spacer(Modifier.width(8.dp))
-                    Button(
-                        onClick = { onRespond(answer.ifBlank { "skip" }) },
-                        enabled = answer.isNotBlank(),
-                    ) { Text("发送") }
+            when (req.kind) {
+                ServerRequest.Kind.CLARIFY, ServerRequest.Kind.VALUE -> {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        OutlinedTextField(
+                            value = answer,
+                            onValueChange = { answer = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = {
+                                Text(
+                                    if (req.kind == ServerRequest.Kind.VALUE) "输入内容（不会保存）" else "输入你的回答",
+                                    fontSize = 13.sp,
+                                )
+                            },
+                            singleLine = true,
+                            visualTransformation = if (req.kind == ServerRequest.Kind.VALUE) {
+                                PasswordVisualTransformation()
+                            } else {
+                                VisualTransformation.None
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Button(
+                            onClick = { onRespond(answer) },
+                            enabled = answer.isNotBlank(),
+                        ) { Text("发送") }
+                    }
+                    TextButton(onClick = { onRespond("skip") }) { Text("跳过") }
                 }
-            } else {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Button(onClick = { onRespond("once") }) { Text("仅允许这一次") }
-                    OutlinedButton(onClick = { onRespond("deny") }) { Text("拒绝") }
+
+                else -> {
+                    val labels = mapOf(
+                        "once" to "仅允许这一次",
+                        "session" to "本会话允许",
+                        "always" to "始终允许",
+                        "deny" to "拒绝",
+                    )
+                    val choices = req.choices.ifEmpty { listOf("once", "deny") }
+                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        for (choice in choices) {
+                            if (choice == "deny") {
+                                OutlinedButton(onClick = { onRespond(choice) }) { Text(labels[choice] ?: choice) }
+                            } else {
+                                Button(onClick = { onRespond(choice) }) { Text(labels[choice] ?: choice) }
+                            }
+                        }
+                    }
                 }
             }
         }

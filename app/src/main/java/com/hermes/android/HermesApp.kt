@@ -1,6 +1,7 @@
 package com.hermes.android
 
 import android.app.Application
+import com.hermes.android.core.AppCtx
 import com.hermes.android.core.CrashLog
 import com.hermes.android.core.HermesRepository
 import com.hermes.android.core.store.SettingsStore
@@ -18,6 +19,9 @@ class HermesApp : Application() {
 
     override fun onCreate() {
         super.onCreate()
+        // Device facts (client context / per-turn tag) read this instead of a
+        // Context being threaded through every ViewModel.
+        AppCtx.init(this)
         // Debug channel: keep the last crash so the next launch can show it.
         CrashLog.install(this)
     }

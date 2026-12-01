@@ -4,6 +4,7 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewModelScope
 import com.hermes.android.core.CommandEntry
+import com.hermes.android.core.DeviceContext
 import com.hermes.android.core.HermesRepository
 import com.hermes.android.core.isStaleSession
 import com.hermes.android.core.model.ModelProvider
@@ -16,6 +17,7 @@ import com.hermes.android.core.net.HermesHttp
 import com.hermes.android.core.net.RpcConnectionState
 import com.hermes.android.core.net.RpcEvent
 import com.hermes.android.core.net.RpcFailure
+import com.hermes.android.core.net.ServerRequestFrame
 import com.hermes.android.core.store.SettingsStore
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.CancellationException
@@ -31,6 +33,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonObject
 
 /** Drives one conversation.
  *
@@ -106,6 +109,7 @@ class ChatViewModel(
     private var nextKey = 1L
     private var nextAttachId = 1L
     private var eventJob: Job? = null
+    private var serverRequestJob: Job? = null
     /** Initialize before init subscribes: Main.immediate can replay events inline. */
     private val preBindEvents = ArrayDeque<RpcEvent>()
     /** Shared by initial opening and connection recovery; never reset after subscriptions start. */
@@ -167,6 +171,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
         // `preBindEvents`, and it looked like "tapping any session crashes".
         // Dispatching without `immediate` guarantees the object is constructed.
         viewModelScope.launch(Dispatchers.Main) { observeEvents() }
+        viewModelScope.launch(Dispatchers.Main) { observeServerRequests() }
         viewModelScope.launch {
             var seen = repo.rpc.eventLossVersion.value
             repo.rpc.eventLossVersion.collect { version ->
@@ -196,6 +201,9 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
         if (openJob?.isActive == true) return
         openJob = viewModelScope.launch {
             repo.connection.first { it == RpcConnectionState.Connected }
+            // Per-connection advert: without it the gateway fails every approval
+            // fast instead of sending a card.
+            runCatching { repo.capabilities() }
             openSession()
             // Model/command inventories need a live socket. Loading them in the
             // same coroutine that waited for the link is what fixes a chat that
@@ -407,7 +415,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
                     m.isSystem -> ChatMessage.Role.System
                     else -> ChatMessage.Role.Assistant
                 },
-                text = m.body,
+                text = if (m.isUser) DeviceContext.strip(m.body) else m.body,
                 reasoning = m.reasoning.orEmpty(),
                 timestamp = ((m.timestamp ?: 0.0) * 1000).toLong(),
             )
@@ -503,6 +511,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
         // Re-attach first, then recover against whatever id the resume returned.
         viewModelScope.launch {
             reattach()
+            runCatching { repo.capabilities() }
             val live = _state.value.sessionId ?: return@launch
             recoverOpenRequests(live)
             scheduleHistoryRecovery(live)
@@ -540,6 +549,39 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
     private fun observeEvents() {
         eventJob?.cancel()
         eventJob = viewModelScope.launch { repo.events.collect { handleEvent(it) } }
+    }
+
+    /**
+     * Live `srq-` server requests (approval / clarify / masked value).
+     *
+     * The gateway only sends these to a client that advertised
+     * `server_requests: true`; before that each approval was failed fast and the
+     * user saw nothing. Requests still unanswered across a reconnect arrive as
+     * `open_requests` from `session.events.since` and are rebuilt by
+     * [recoverOpenRequests].
+     */
+    private fun observeServerRequests() {
+        serverRequestJob?.cancel()
+        // Test doubles stub only `events`; an unstubbed repository returns null
+        // here and the collector would crash the constructor.
+        val requests = runCatching { repo.serverRequests }.getOrNull() ?: return
+        serverRequestJob = viewModelScope.launch {
+            requests.collect { frame -> handleServerRequest(frame) }
+        }
+    }
+
+    private fun handleServerRequest(frame: ServerRequestFrame) {
+        val card = requestCard(frame.method, frame.id, frame.params)
+        if (card == null) {
+            // Unrenderable kinds (tour / preview bridges): answer at once so the
+            // agent is not parked for the full deadline.
+            viewModelScope.launch {
+                runCatching { repo.failServerRequest(frame.id, "Android 客户端不支持该交互：${frame.method}") }
+            }
+            return
+        }
+        requestRevision++
+        _state.update { it.copy(pendingRequest = card) }
     }
 
     // ------------------------------------------------------------- session ---
@@ -640,7 +682,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
                             m.isSystem -> ChatMessage.Role.System
                             else -> ChatMessage.Role.Assistant
                         },
-                        text = m.body,
+                        text = if (m.isUser) DeviceContext.strip(m.body) else m.body,
                         reasoning = m.reasoning.orEmpty(),
                         timestamp = ((m.timestamp ?: 0.0) * 1000).toLong(),
                     )
@@ -856,6 +898,16 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
 
             "session.title" -> ev.payload.stringOrNull("title")?.let { t ->
                 _state.update { s -> s.copy(title = t) }
+            }
+
+            "request.cancel" -> {
+                val id = ev.payload.stringOrNull("id").orEmpty()
+                if (id.isNotBlank()) {
+                    requestRevision++
+                    _state.update { s ->
+                        if (s.pendingRequest?.id == id) s.copy(pendingRequest = null) else s
+                    }
+                }
             }
 
             "approval.request", "clarify.request" -> {
@@ -1093,7 +1145,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
                     ) }
                     return@launch
                 }
-                runCatching { onLiveSession { sid -> repo.submitPrompt(sid, item.composed) } }.fold(
+                runCatching { onLiveSession { sid -> repo.submitPrompt(sid, DeviceContext.withTag(item.composed)) } }.fold(
                     onSuccess = {
                         if (gen != sessionGeneration) return@fold
                         sendBuffer.remove(key)
@@ -1304,10 +1356,36 @@ fun addAttachments(items: List<PendingAttachment>) {
  * a late reply for request A used to dismiss a newer request B, leaving the
  * user unable to retry.
  */
-fun respondToRequest(request: ServerRequest, choice: String) = viewModelScope.launch {
+    fun respondToRequest(request: ServerRequest, choice: String) = viewModelScope.launch {
         val gen = sessionGeneration
         requestRevision++
-        runCatching { repo.serverResponse(request.id, choice) }.fold(
+        val answer = if (choice == "skip") "" else choice
+        runCatching {
+            if (request.overSocket) {
+                val result = when (request.kind) {
+                    ServerRequest.Kind.APPROVAL ->
+                        buildJsonObject { put("choice", JsonPrimitive(answer)) }
+                    ServerRequest.Kind.CLARIFY ->
+                        if (request.questions.size > 1) {
+                            // The card takes one input; answer the first question
+                            // rather than inventing the rest.
+                            buildJsonObject {
+                                put("answers", buildJsonObject {
+                                    put(request.questions.first().qid, JsonPrimitive(answer))
+                                })
+                            }
+                        } else {
+                            buildJsonObject { put("answer", JsonPrimitive(answer)) }
+                        }
+                    ServerRequest.Kind.VALUE ->
+                        buildJsonObject { put("value", JsonPrimitive(answer)) }
+                    else -> JsonObject(emptyMap())
+                }
+                repo.respondServerRequest(request.id, result)
+            } else {
+                repo.serverResponse(request.id, choice)
+            }
+        }.fold(
             onSuccess = {
                 if (gen != sessionGeneration) return@fold
                 requestRevision++

@@ -5,6 +5,9 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -87,5 +90,29 @@ class ChatRecoveryTest {
         val card = recoverRequest(listOf(OpenRequest("q", "clarify.request", "session", payload)), "session", null)
         assertEquals(ServerRequest("q", ServerRequest.Kind.CLARIFY, "Which file?"), card)
         assertNull(requestCard("approval.request", "", payload))
+    }
+
+    @Test fun srqApprovalKeepsServerChoicesAndAnswersItsOwnId() {
+        val payload = buildJsonObject {
+            put("command", "rm -rf /tmp/demo")
+            put("choices", buildJsonArray {
+                add(JsonPrimitive("once")); add(JsonPrimitive("session"))
+                add(JsonPrimitive("always")); add(JsonPrimitive("deny"))
+            })
+        }
+        val card = requestCard("approval", "srq-abc", payload)!!
+        assertEquals(ServerRequest.Kind.APPROVAL, card.kind)
+        assertEquals("rm -rf /tmp/demo", card.text)
+        assertEquals(listOf("once", "session", "always", "deny"), card.choices)
+        assertTrue(card.overSocket)
+    }
+
+    @Test fun legacyApprovalCardIsNotAnsweredOverSocket() {
+        val card = requestCard("approval.request", "r1", JsonObject(mapOf("command" to JsonPrimitive("x"))))!!
+        assertFalse(card.overSocket)
+    }
+
+    @Test fun unsupportedServerRequestIsNotACard() {
+        assertNull(requestCard("tour", "srq-xyz", JsonObject(emptyMap())))
     }
 }
