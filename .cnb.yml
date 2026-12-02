@@ -111,7 +111,7 @@
         - name: Create the CNB Release
           type: git:release
           options:
-            title: Hermes Android 0.1.8-debug
+            title: Hermes Android 0.2.0-debug
             preRelease: false
             latest: true
             descriptionFromFile: RELEASE_NOTES.md
