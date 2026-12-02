@@ -1,6 +1,6 @@
 name: Build APK
 
-# Builds the debug APK on GitHub's own runners and attaches it to the release.
+# Builds the optimized APK on GitHub's own runners and attaches it to the release.
 #
 # Why this exists: uploading a ~58 MB asset from a workstation means holding one
 # connection open for minutes, and any drop in between makes the upload endpoint
@@ -109,14 +109,14 @@ jobs:
           java -version
           ./gradlew --version
 
-      - name: Test and build debug APK
-        run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --no-daemon --stacktrace
+      - name: Test and build optimized APK
+        run: ./gradlew :app:testDebugUnitTest :app:assembleOptimized --no-daemon --stacktrace
 
       - name: Report the artifact
         run: |
-          # Publish it as Hermes.apk, not Gradle's app-debug.apk, so the asset
+          # Publish it as Hermes.apk, not Gradle's app-optimized.apk, so the asset
           # name is stable across runs and --clobber actually replaces it.
-          cp app/build/outputs/apk/debug/app-debug.apk Hermes.apk
+          cp app/build/outputs/apk/optimized/app-optimized.apk Hermes.apk
           ls -l Hermes.apk
           sha256sum Hermes.apk
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME:-/usr/local/lib/android/sdk}}"
