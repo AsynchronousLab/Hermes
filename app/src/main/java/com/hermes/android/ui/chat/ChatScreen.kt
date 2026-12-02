@@ -15,6 +15,7 @@ import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
@@ -42,11 +43,16 @@ import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
 import com.hermes.android.core.model.ReasoningLevel
 import com.hermes.android.core.net.RpcConnectionState
 import com.hermes.android.ui.markdown.MarkdownText
+import com.hermes.android.ui.media.ChatImage
+import com.hermes.android.ui.media.formatBytes
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 /**
@@ -77,6 +83,7 @@ fun ChatScreen(
     onConsumeRestoredDraft: () -> Unit,
     /** Opens the session this one was branched from, when it has a parent. */
     onOpenParent: (String) -> Unit = {},
+    onToggleStrip: (Long) -> Unit,
 ) {
     val listState = rememberLazyListState()
     var input by rememberSaveable { mutableStateOf("") }
@@ -129,7 +136,10 @@ fun ChatScreen(
     var autoFollow by remember { mutableStateOf(true) }
     LaunchedEffect(scrollKey) {
         if (transcript.isNotEmpty() && autoFollow) {
-            listState.animateScrollToEnd()
+            // 流式期间用瞬时落位：动画滚动会被下一帧的新 delta 取消再重启，
+            // 结果是一直卡在动画里，既费又抖。落定后的新消息才用动画。
+            if (state.streaming) listState.scrollToEndInstant()
+            else listState.animateScrollToEnd()
         }
     }
     LaunchedEffect(listState) {
@@ -271,12 +281,19 @@ fun ChatScreen(
                         LazyColumn(
                             state = listState,
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                            verticalArrangement = Arrangement.spacedBy(10.dp),
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+                            // 间距交给气泡自己：同一人连续消息贴紧，换人才拉开。
+                            verticalArrangement = Arrangement.spacedBy(0.dp),
                         ) {
-                            items(transcript, key = { it.key }) { msg ->
+                            itemsIndexed(transcript, key = { _, it -> it.key }) { index, msg ->
+                                val prev = transcript.getOrNull(index - 1)
+                                val next = transcript.getOrNull(index + 1)
                                 MessageBubble(
                                     msg = msg,
+                                    groupFirst = prev == null || prev.role != msg.role,
+                                    groupLast = next == null || next.role != msg.role,
+                                    stripOpen = msg.anchor in state.expandedStrips,
+                                    onToggleStrip = { onToggleStrip(msg.anchor) },
                                     highlighted = msg.key == highlightKey,
                                     onSpeak = onSpeak,
                                     onRetry = if (msg.role == ChatMessage.Role.User &&
@@ -717,9 +734,59 @@ private fun joinBlocks(x: String, y: String): String = when {
     else -> "$x\n\n$y"
 }
 
+/** 文件/PDF 的卡片：图标 + 名称 + 体积，替代原来只有一行文件名。 */
+@Composable
+private fun AttachmentCard(a: AttachmentRef, onPrimary: Boolean) {
+    val fg = if (onPrimary) MaterialTheme.colorScheme.onPrimary
+    else MaterialTheme.colorScheme.onSurface
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(vertical = 3.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .background(
+                if (onPrimary) Color.White.copy(alpha = 0.16f)
+                else MaterialTheme.colorScheme.surface.copy(alpha = 0.65f)
+            )
+            .padding(9.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            when (a.kind) {
+                AttachmentRef.Kind.IMAGE -> Icons.Default.Image
+                AttachmentRef.Kind.PDF -> Icons.Default.PictureAsPdf
+                else -> Icons.Default.InsertDriveFile
+            },
+            null, Modifier.size(20.dp),
+            tint = fg,
+        )
+        Spacer(Modifier.width(8.dp))
+        Column(Modifier.weight(1f)) {
+            Text(
+                a.name,
+                fontSize = 12.sp, maxLines = 2,
+                overflow = TextOverflow.Ellipsis,
+                color = fg,
+            )
+            val size = formatBytes(a.sizeBytes)
+            if (size.isNotEmpty()) {
+                Spacer(Modifier.height(1.dp))
+                Text(size, fontSize = 10.sp, color = fg.copy(alpha = 0.65f))
+            }
+        }
+    }
+}
+
+/** 气泡页脚的时间，HH:mm；时间戳缺失时返回空串。 */
+private fun messageTime(ts: Long): String =
+    if (ts <= 0) "" else SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date(ts))
+
 @Composable
 private fun MessageBubble(
     msg: ChatMessage,
+    groupFirst: Boolean,
+    groupLast: Boolean,
+    stripOpen: Boolean,
+    onToggleStrip: () -> Unit,
     /** Flashes the bubble after a jump so the reader can see where they landed. */
     highlighted: Boolean = false,
     onSpeak: (String) -> Unit,
@@ -732,6 +799,8 @@ private fun MessageBubble(
     val isUser = msg.role == ChatMessage.Role.User
     val clipboard = LocalClipboardManager.current
     var menu by remember(msg.key) { mutableStateOf(false) }
+    var previewSource by remember { mutableStateOf<String?>(null) }
+    val timeLabel = remember(msg.timestamp) { messageTime(msg.timestamp) }
     val haptic = androidx.compose.ui.platform.LocalHapticFeedback.current
 
     // Anything that would render *below* the execution strip. Gates the
@@ -742,7 +811,11 @@ private fun MessageBubble(
     val hasBody = msg.text.isNotBlank() || msg.attachments.isNotEmpty() || msg.failed
 
     if (msg.role == ChatMessage.Role.System) {
-        Row(Modifier.fillMaxWidth().padding(vertical = 2.dp), horizontalArrangement = Arrangement.Center) {
+        Row(
+            Modifier.fillMaxWidth()
+                .padding(top = if (groupFirst) 10.dp else 2.dp, bottom = 2.dp),
+            horizontalArrangement = Arrangement.Center,
+        ) {
             Text(
                 msg.text, style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -752,19 +825,24 @@ private fun MessageBubble(
     }
 
     val bubbleShape = RoundedCornerShape(
-        topStart = 14.dp, topEnd = 14.dp,
-        bottomStart = if (isUser) 14.dp else 4.dp,
-        bottomEnd = if (isUser) 4.dp else 14.dp,
+        topStart = 18.dp, topEnd = 18.dp,
+        // 气泡尾巴只落在这一组的最后一条上，中间几条保持圆角。
+        bottomStart = if (isUser) 18.dp else if (groupLast) 5.dp else 18.dp,
+        bottomEnd = if (isUser) if (groupLast) 5.dp else 18.dp else 18.dp,
     )
 
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start) {
+    Row(
+        Modifier.fillMaxWidth()
+            .padding(top = if (groupFirst) 10.dp else 2.dp),
+        horizontalArrangement = if (isUser) Arrangement.End else Arrangement.Start,
+    ) {
         if (!isUser) {
-            Avatar()
+            if (groupFirst) Avatar() else Spacer(Modifier.size(32.dp))
             Spacer(Modifier.width(8.dp))
         }
         Column(
             Modifier
-                .widthIn(max = 320.dp)
+                .widthIn(max = 330.dp)
                 .clip(bubbleShape)
                 .background(
                     if (isUser) MaterialTheme.colorScheme.primary
@@ -790,12 +868,12 @@ private fun MessageBubble(
                         }
                     )
                 }
-                .padding(horizontal = 12.dp, vertical = 9.dp),
+                .padding(horizontal = 12.dp, vertical = 8.dp),
         ) {
             // Reasoning and tool calls collapse into a single strip so the
             // bubble stays readable; both remain one tap away.
             if (!isUser && (msg.hasThinking || msg.tools.isNotEmpty())) {
-                ExecutionStrip(msg)
+                ExecutionStrip(msg, open = stripOpen, onToggle = onToggleStrip)
                 if (hasBody) {
                     Spacer(Modifier.height(7.dp))
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant, thickness = 0.5.dp)
@@ -805,24 +883,24 @@ private fun MessageBubble(
 
             if (msg.attachments.isNotEmpty()) {
                 msg.attachments.forEach { a ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            when (a.kind) {
-                                AttachmentRef.Kind.IMAGE -> Icons.Default.Image
-                                AttachmentRef.Kind.PDF -> Icons.Default.PictureAsPdf
-                                AttachmentRef.Kind.FILE -> Icons.Default.InsertDriveFile
-                            },
-                            null, Modifier.size(13.dp),
-                        )
-                        Spacer(Modifier.width(4.dp))
-                        Text(
-                            a.name, fontSize = 11.sp,
-                            color = if (isUser) MaterialTheme.colorScheme.onPrimary
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
+                    when (a.kind) {
+                        AttachmentRef.Kind.IMAGE -> {
+                            val src = a.thumb ?: a.localUri
+                            if (src != null) {
+                                ChatImage(
+                                    source = src,
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 3.dp),
+                                    onClick = { previewSource = src },
+                                )
+                            } else {
+                                // 历史消息只有文件名、没有字节：退回卡片，不留空图框。
+                                AttachmentCard(a, onPrimary = isUser)
+                            }
+                        }
+                        else -> AttachmentCard(a, onPrimary = isUser)
                     }
                 }
-                Spacer(Modifier.height(5.dp))
+                if (msg.text.isNotBlank()) Spacer(Modifier.height(4.dp))
             }
 
             // A blank body still occupied a full line of `Text`, so reasoning-only rows
@@ -834,6 +912,7 @@ private fun MessageBubble(
                     text = msg.text,
                     color = if (isUser) MaterialTheme.colorScheme.onPrimary
                     else MaterialTheme.colorScheme.onSurface,
+                    streaming = msg.streaming,
                 )
             }
 
@@ -872,39 +951,39 @@ private fun MessageBubble(
                 }
             }
 
-            if (!isUser && !msg.streaming && msg.text.isNotBlank()) {
-                Spacer(Modifier.height(4.dp))
-                Row {
-                    Box(Modifier.clickable { clipboard.setText(AnnotatedString(msg.text)) }.padding(2.dp)) {
-                        Icon(
-                            Icons.Default.ContentCopy, "复制",
-                            Modifier.size(13.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            // Telegram 式页脚：时间 + 送达状态，只出现在这一组的最后一条。
+            if (groupLast) {
+                Spacer(Modifier.height(2.dp))
+                Row(
+                    Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.End,
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    if (msg.timestamp > 0) {
+                        Text(
+                            timeLabel,
+                            fontSize = 10.sp,
+                            color = if (isUser) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+                            else MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.9f),
                         )
                     }
-                    Spacer(Modifier.width(10.dp))
-                    Box(Modifier.clickable { onSpeak(msg.text) }.padding(2.dp)) {
-                        Icon(
-                            Icons.Default.VolumeUp, "朗读",
-                            Modifier.size(13.dp),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                    if (isUser) {
+                        Spacer(Modifier.width(4.dp))
+                        Text(
+                            when {
+                                msg.sending -> "…"
+                                msg.delivered -> "✓✓"
+                                else -> "!"
+                            },
+                            fontSize = 10.sp,
+                            color = if (isUser) MaterialTheme.colorScheme.onPrimary.copy(alpha = 0.75f)
+                            else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
-                    }
-                    // 分叉入口挂在每条 AI 回复上：从此处继续，而不是分叉整个会话。
-                    if (onFork != null) {
-                        Spacer(Modifier.width(10.dp))
-                        Box(Modifier.clickable { onFork() }.padding(2.dp)) {
-                            Icon(
-                                Icons.Default.CallSplit, "从此处继续",
-                                Modifier.size(13.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            )
-                        }
                     }
                 }
             }
 
-            // 长按菜单：复制 / 引用 / 从此处继续。
+            // 长按菜单：复制 / 朗读 / 引用 / 从此处继续。
             DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
                 if (msg.text.isNotBlank()) {
                     DropdownMenuItem(
@@ -913,6 +992,10 @@ private fun MessageBubble(
                             menu = false
                             clipboard.setText(AnnotatedString(msg.text))
                         },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("朗读") },
+                        onClick = { menu = false; onSpeak(msg.text) },
                     )
                     if (onQuote != null) {
                         DropdownMenuItem(
@@ -932,14 +1015,27 @@ private fun MessageBubble(
                 }
             }
         }
-        if (isUser) Spacer(Modifier.width(8.dp))
+        if (isUser) Spacer(Modifier.width(4.dp))
+    }
+
+    previewSource?.let { src ->
+        Dialog(onDismissRequest = { previewSource = null }) {
+            ChatImage(
+                source = src,
+                modifier = Modifier.fillMaxWidth(),
+                corner = 0.dp,
+                onClick = { previewSource = null },
+            )
+        }
     }
 }
 
-/** Collapsed-by-default summary of reasoning + tool activity for one turn. */
+/**
+ * 思考 + 工具调用的折叠条。展开状态由 ViewModel 持有（按锚点），
+ * 所以流式更新、气泡合并、列表回收都不会把用户展开的条重新折叠。
+ */
 @Composable
-private fun ExecutionStrip(msg: ChatMessage) {
-    var open by remember(msg.key) { mutableStateOf(false) }
+private fun ExecutionStrip(msg: ChatMessage, open: Boolean, onToggle: () -> Unit) {
     val summary = buildString {
         if (msg.hasThinking) append("思考 ")
         msg.toolSummary?.let { append(it) }
@@ -947,7 +1043,7 @@ private fun ExecutionStrip(msg: ChatMessage) {
 
     Column(Modifier.fillMaxWidth()) {
         Row(
-            Modifier.clickable { open = !open }.padding(vertical = 1.dp),
+            Modifier.clickable(onClick = onToggle).padding(vertical = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -961,6 +1057,14 @@ private fun ExecutionStrip(msg: ChatMessage) {
                 style = MaterialTheme.typography.labelSmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            if (msg.streaming && msg.hasThinking) {
+                Spacer(Modifier.width(6.dp))
+                Text(
+                    "生成中…",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f),
+                )
+            }
         }
         AnimatedVisibility(open) {
             Column(Modifier.padding(top = 6.dp)) {
@@ -973,7 +1077,7 @@ private fun ExecutionStrip(msg: ChatMessage) {
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        msg.reasoning.takeLast(1500),
+                        msg.reasoning,
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )

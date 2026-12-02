@@ -395,5 +395,6 @@ private fun ChatRoute(
             // durable id, the same route the list uses.
             navController.navigate(Routes.chat("resume:$parent"))
         },
+        onToggleStrip = vm::toggleStrip,
     )
 }

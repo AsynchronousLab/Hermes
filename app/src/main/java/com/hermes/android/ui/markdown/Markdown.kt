@@ -28,6 +28,8 @@ import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import com.hermes.android.ui.media.ChatImage
 
 /**
  * A compact Markdown renderer for chat bubbles.
@@ -44,8 +46,15 @@ fun MarkdownText(
     text: String,
     modifier: Modifier = Modifier,
     color: Color = MaterialTheme.colorScheme.onSurface,
+    /**
+     * 流式期间走轻量路径：只做行内样式，不拆块。
+     *
+     * 块级解析要对整段文本重新分行、逐行跑六七个正则，并且每帧产出一棵
+     * 全新的块树（代码块/表格/列表全部重建）。30fps 的 delta 下这是最贵的
+     * 一环；流式里只保留粗体/代码/链接的样式，落定后再完整渲染一次。
+     */
+    streaming: Boolean = false,
 ) {
-    val blocks = remember(text) { parseMarkdown(text) }
     // Model-provided links must actually open: the label was styled like a
     // link while the URL was discarded, so reference material looked clickable
     // and was not.
@@ -60,10 +69,23 @@ fun MarkdownText(
             )
         }
     }
+
+    if (streaming) {
+        Text(
+            inlineStyled(text, color, openLink),
+            modifier = modifier.fillMaxWidth(),
+            style = MaterialTheme.typography.bodyLarge,
+            color = color,
+        )
+        return
+    }
+
+    val blocks = remember(text) { parseMarkdown(text) }
     Column(modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(6.dp)) {
         blocks.forEach { block ->
             when (block) {
                 is MdBlock.Code -> CodeBlock(block)
+                is MdBlock.Image -> MediaBlock(block)
                 is MdBlock.Paragraph -> Text(
                     inlineStyled(block.text, color, openLink),
                     style = MaterialTheme.typography.bodyLarge,
@@ -128,6 +150,26 @@ fun MarkdownText(
 
                 is MdBlock.Table -> TableBlock(block, color, openLink)
             }
+        }
+    }
+}
+
+@Composable
+private fun MediaBlock(block: MdBlock.Image) {
+    var preview by remember { mutableStateOf(false) }
+    ChatImage(
+        source = block.url,
+        modifier = Modifier.fillMaxWidth(),
+        onClick = { preview = true },
+    )
+    if (preview) {
+        Dialog(onDismissRequest = { preview = false }) {
+            ChatImage(
+                source = block.url,
+                modifier = Modifier.fillMaxWidth(),
+                corner = 0.dp,
+                onClick = { preview = false },
+            )
         }
     }
 }
@@ -309,6 +351,8 @@ private sealed interface MdBlock {
     data class Bullet(val text: String) : MdBlock
     data class Ordered(val index: Int, val text: String) : MdBlock
     data class Quote(val text: String) : MdBlock
+    /** 独占一行的 `![alt](url)`：模型贴图时按富媒体显示，而不是一行花括号。 */
+    data class Image(val alt: String, val url: String) : MdBlock
     data object Rule : MdBlock
     data class Table(val headers: List<String>, val rows: List<List<String>>) : MdBlock
 }
@@ -320,7 +364,8 @@ private val ORDERED = Regex("^\\s*(\\d+)[.)]\\s+(.+)$")
 private val ROW = Regex("^\\s*\\|(.+)\\|\\s*$")
 private val TABLE_RULE = Regex("^\\s*\\|[\\s:|-]+\\|\\s*$")
 private val RULE = Regex("^[-*_]{3,}$")
-private val STARTS_BLOCK = Regex("^\\s*(?:`{3}|~{3}|#{1,6}\\s|[-*+]\\s|\\d+[.)]\\s|>\\s|\\|)")
+private val IMAGE_LINE = Regex("^\\s*!\\[([^]]*)]\\((.+)\\)\\s*$")
+private val STARTS_BLOCK = Regex("^\\s*(?:`{3}|~{3}|#{1,6}\\s|[-*+]\\s|\\d+[.)]\\s|>\\s|\\||!\\[)")
 
 /**
  * Block-level parse mirroring markdown.js: fences first, then tables, then the rest.
@@ -352,6 +397,13 @@ private fun parseMarkdown(input: String): List<MdBlock> {
         }
 
         if (line.isBlank()) { i++; continue }
+
+        val image = IMAGE_LINE.find(line)
+        if (image != null) {
+            out.add(MdBlock.Image(image.groupValues[1], image.groupValues[2].trim()))
+            i++
+            continue
+        }
 
         val tableHead = ROW.find(line)
         val tableRule = TABLE_RULE.matches(lines.getOrNull(i + 1).orEmpty())

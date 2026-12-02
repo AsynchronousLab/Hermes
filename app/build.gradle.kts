@@ -43,8 +43,29 @@ android {
             versionNameSuffix = "-debug"
         }
         release {
-            isMinifyEnabled = false
+            // 之前这里是 false：release 包和 debug 一样没压缩、没内联，
+            // Compose 每帧的调用开销原样保留，等于白搭一个 release 变体。
+            isMinifyEnabled = true
+            isShrinkResources = true
             proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+            // 本地个人使用：用 debug keystore 签，装得上就行。
+            signingConfig = signingConfigs.getByName("debug")
+        }
+        /**
+         * 和 debug 同包名（applicationIdSuffix 继承 ".debug"，可直接覆盖安装），
+         * 但走 release 级的 R8 + 资源收缩。给"要流畅、又不想丢配置"的安装用。
+         */
+        create("optimized") {
+            initWith(getByName("debug"))
+            isDebuggable = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(
+                getDefaultProguardFile("proguard-android-optimize.txt"),
+                "proguard-rules.pro",
+            )
+            signingConfig = signingConfigs.getByName("debug")
+            matchingFallbacks += listOf("debug")
         }
     }
 

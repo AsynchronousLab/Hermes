@@ -21,6 +21,12 @@ data class ChatMessage(
     val key: Long,
     val role: Role,
     val text: String,
+    /**
+     * 展开状态的稳定锚点。合并气泡的 `key` 会跟随最后一段变化，
+     * 思考/工具折叠条若挂在 key 上，每多一段就会重置成折叠态；
+     * 锚点取这一轮第一段的 key，整轮不变。
+     */
+    val anchor: Long = key,
     val reasoning: String = "",
     val tools: List<ToolCall> = emptyList(),
     val streaming: Boolean = false,
@@ -65,6 +71,13 @@ data class AttachmentRef(
     val kind: Kind,
     val localUri: String? = null,
     val uploaded: Boolean = false,
+    /** 原始字节数，用于文件卡片展示；0 = 未知。 */
+    val sizeBytes: Long = 0,
+    /**
+     * 已读进内存的预览数据（图片用）。格式为 `data:<mime>;base64,<...>`
+     * 或裸 base64；为空时回退到 [localUri]。历史消息拿不到字节就没有这一项。
+     */
+    val thumb: String? = null,
 ) {
     enum class Kind { IMAGE, PDF, FILE }
 }
@@ -115,6 +128,12 @@ data class ChatUiState(
     val listening: Boolean = false,
     val speakReplies: Boolean = false,
     val pendingRequest: ServerRequest? = null,
+    /**
+     * 已展开的思考/工具折叠条，按 [ChatMessage.anchor] 记录。
+     * 放在 state 里而不是 composable 的 remember：列表回收、流式更新、
+     * 气泡合并都不会再把它折叠回去。
+     */
+    val expandedStrips: Set<Long> = emptySet(),
     /**
      * Text handed back to the composer after a failed send (upload or submit),
      * so a retry is one tap instead of a retype. Cleared once applied.

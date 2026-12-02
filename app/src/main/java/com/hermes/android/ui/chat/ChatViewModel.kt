@@ -25,6 +25,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -132,6 +133,15 @@ class ChatViewModel(
 
     /** True while a tool call means no text segment is open. */
     private var segmentOpen = false
+
+    /**
+     * 流式文本在 ViewModel 侧先攒后写：网关按 ~30fps 推 delta，逐条写进
+     * state 会让整屏每秒重组 30 次（Markdown 全量重解析、长文本重排、滚动
+     * 动画反复取消重启）。攒 100ms 落一次，肉眼仍是打字机，UI 压力降到 1/3。
+     */
+    private val pendingText = StringBuilder()
+    private val pendingReasoning = StringBuilder()
+    private var flushJob: Job? = null
 
     /**
      * Incremented on every session switch. Async results captured for an older
@@ -408,6 +418,10 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
     /** Replaces delivered rows with server rows, keeping local-only ones. */
     private fun applyHistory(rows: List<com.hermes.android.core.model.SessionMessage>) {
         val mapped = rows.map { m ->
+            // 历史里的用户消息只剩 `@file:名称` 文本行，没有附件对象。
+            // 拆出来变成卡片，否则历史回放里是一排裸标记。
+            val (body, refs) = if (m.isUser) extractAttachmentMarkers(DeviceContext.strip(m.body))
+            else m.body to emptyList()
             ChatMessage(
                 key = nextKey++,
                 role = when {
@@ -415,9 +429,10 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
                     m.isSystem -> ChatMessage.Role.System
                     else -> ChatMessage.Role.Assistant
                 },
-                text = if (m.isUser) DeviceContext.strip(m.body) else m.body,
+                text = body,
                 reasoning = m.reasoning.orEmpty(),
                 timestamp = ((m.timestamp ?: 0.0) * 1000).toLong(),
+                attachments = refs,
             )
         }
         transcriptRevision++
@@ -498,6 +513,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
             return
         }
         segmentOpen = false
+        clearPendingDeltas()
         refreshAfterTurn = refreshAfterTurn || _state.value.streaming
         _state.update { s ->
             s.copy(
@@ -718,6 +734,7 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
         sendJobs.clear()
         sendBuffer.clear()
         segmentOpen = false
+        clearPendingDeltas()
         _state.update {
             // Reset every session-scoped field: carrying messages or a pending
             // approval across a switch showed the previous chat's content.
@@ -768,6 +785,15 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
         }
         if (ev.sessionId.isNotEmpty() && ev.sessionId != sid) return
         transcriptRevision++
+
+        // 结构性事件先落盘，保证顺序：message.complete 的权威文本要覆盖
+        // 它之前的所有 delta，而不能被一个迟到的 flush 再拼到后面。
+        if (ev.type != "message.delta" &&
+            ev.type != "reasoning.delta" &&
+            ev.type != "thinking.delta"
+        ) {
+            flushDeltas()
+        }
 
         when (ev.type) {
             "message.start" -> {
@@ -1040,11 +1066,56 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
 
     private fun appendToSegment(chunk: String) {
         ensureSegment()
-        _state.update { s -> s.copy(messages = s.messages.mapLastStreaming { it.copy(text = it.text + chunk) }) }
+        queueText(chunk)
     }
 
-    private fun appendReasoning(chunk: String) = _state.update { s ->
-        s.copy(messages = s.messages.mapLastStreaming { it.copy(reasoning = it.reasoning + chunk) })
+    private fun appendReasoning(chunk: String) {
+        ensureSegment()
+        queueReasoning(chunk)
+    }
+
+    // ---- 流式 delta 聚合（100ms 落一次状态，见 pendingText 注释） ----
+
+    private fun queueText(chunk: String) {
+        pendingText.append(chunk)
+        scheduleFlush()
+    }
+
+    private fun queueReasoning(chunk: String) {
+        pendingReasoning.append(chunk)
+        scheduleFlush()
+    }
+
+    private fun scheduleFlush() {
+        if (flushJob?.isActive == true) return
+        flushJob = viewModelScope.launch {
+            delay(STREAM_FLUSH_MS)
+            flushDeltas()
+        }
+    }
+
+    /** 把攒下的文本一次性写进最后一条流式消息。 */
+    private fun flushDeltas() {
+        if (pendingText.isEmpty() && pendingReasoning.isEmpty()) return
+        val text = pendingText.toString()
+        val reasoning = pendingReasoning.toString()
+        pendingText.setLength(0)
+        pendingReasoning.setLength(0)
+        _state.update { s ->
+            s.copy(
+                messages = s.messages.mapLastStreaming {
+                    it.copy(
+                        text = if (text.isEmpty()) it.text else it.text + text,
+                        reasoning = if (reasoning.isEmpty()) it.reasoning else it.reasoning + reasoning,
+                    )
+                },
+            )
+        }
+    }
+
+    private fun clearPendingDeltas() {
+        pendingText.setLength(0)
+        pendingReasoning.setLength(0)
     }
 
     // ------------------------------------------------------------------ input ---
@@ -1071,7 +1142,17 @@ private fun parseTarget(raw: String?): Triple<Target, String?, String?> {
         }
         if (trimmed.isEmpty() && pending.isEmpty()) return false
 
-        val refs = pending.map { AttachmentRef(it.name, it.kind, uploaded = true) }
+        val refs = pending.map { AttachmentRef(
+            name = it.name,
+            kind = it.kind,
+            uploaded = true,
+            sizeBytes = it.size,
+            // 图片的预览字节已经在内存里（就是上传用的 base64），
+            // 直接交给气泡渲染，省掉一次从 content:// 重新读盘。
+            thumb = if (it.kind == AttachmentRef.Kind.IMAGE) {
+                "data:${it.mime};base64,${it.base64}"
+            } else null,
+        ) }
         val composed = buildString {
             if (trimmed.isNotEmpty()) append(trimmed)
             if (pending.isNotEmpty()) {
@@ -1513,6 +1594,17 @@ fun addAttachments(items: List<PendingAttachment>) {
     fun setSpeakReplies(v: Boolean) = _state.update { it.copy(speakReplies = v) }
     fun setListening(v: Boolean) = _state.update { it.copy(listening = v) }
 
+    /** 展开/收起某一条思考+工具条；状态挂在整轮气泡的稳定锚点上。 */
+    fun toggleStrip(anchor: Long) = _state.update { s ->
+        s.copy(
+            expandedStrips = if (anchor in s.expandedStrips) {
+                s.expandedStrips - anchor
+            } else {
+                s.expandedStrips + anchor
+            },
+        )
+    }
+
     /** The composer applied a restored draft; drop the hand-off copy. */
     fun consumeRestoreDraft() = _state.update { it.copy(restoreDraft = null) }
 
@@ -1534,6 +1626,48 @@ fun addAttachments(items: List<PendingAttachment>) {
 }
 
 // ------------------------------------------------------------------ helpers ---
+
+/** 流式文本落 state 的间隔：100ms ≈ 10fps，打字机观感不变，重组压力降到 1/3。 */
+private const val STREAM_FLUSH_MS = 100L
+
+/**
+ * 把历史用户消息里的 `@file:名称` 行拆成附件卡片。
+ *
+ * 服务端的历史只保留文本，没有附件对象，所以图片历史拿不到字节 —— 但至少
+ * 不再把标记原样画出来。代码块里的同形文本不动：那是在讨论语法，不是附件。
+ */
+internal fun extractAttachmentMarkers(text: String): Pair<String, List<AttachmentRef>> {
+    val kept = StringBuilder()
+    val refs = mutableListOf<AttachmentRef>()
+    var fence: String? = null
+    for (line in text.lines()) {
+        val tick = line.trimStart().takeWhile { it == '`' || it == '~' }
+        if (fence == null && tick.length >= 3) {
+            fence = tick
+        } else if (fence != null && tick.length >= fence.length) {
+            fence = null
+        }
+        val insideFence = fence != null && tick.length < 3
+        val trimmed = line.trim()
+        if (!insideFence && trimmed.startsWith("@file:")) {
+            val name = trimmed.removePrefix("@file:").trim()
+            if (name.isNotEmpty()) {
+                refs += AttachmentRef(name = name, kind = attachmentKind(name), uploaded = true)
+            }
+        } else {
+            kept.append(line).append('\n')
+        }
+    }
+    return kept.toString().trimEnd('\n') to refs
+}
+
+private fun attachmentKind(name: String): AttachmentRef.Kind = when (
+    name.substringAfterLast('.', "").lowercase()
+) {
+    "png", "jpg", "jpeg", "gif", "webp", "bmp", "heic" -> AttachmentRef.Kind.IMAGE
+    "pdf" -> AttachmentRef.Kind.PDF
+    else -> AttachmentRef.Kind.FILE
+}
 
 /** Maps the currently streaming assistant message, if any. */
 private fun List<ChatMessage>.mapLastStreaming(block: (ChatMessage) -> ChatMessage): List<ChatMessage> {
